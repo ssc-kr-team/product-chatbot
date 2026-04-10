@@ -1,10 +1,5 @@
 
-import io
-import json
-import os
-import re
-import shutil
-import uuid
+import io, json, os, re, shutil, sqlite3, uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -21,14 +16,17 @@ except Exception:
     PdfReader = None
 
 BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-UPLOAD_DIR = DATA_DIR / "uploads"
-REVIEW_DIR = DATA_DIR / "review_queue"
-DATA_FILE = Path(os.getenv("PRODUCT_MASTER_FILE", str(DATA_DIR / "product_master.xlsx")))
+PERSISTENT_ROOT = Path(os.getenv("PERSISTENT_ROOT", str(BASE_DIR / "persistent_data")))
+PERSISTENT_ROOT.mkdir(parents=True, exist_ok=True)
+UPLOAD_DIR = PERSISTENT_ROOT / "uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+DATA_FILE = Path(os.getenv("PRODUCT_MASTER_FILE", str(PERSISTENT_ROOT / "product_master.xlsx")))
 SHEET_NAME = os.getenv("PRODUCT_MASTER_SHEET", "MASTER_DB")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "korea_lighting_2026")
 ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "*").split(",")
 INTERNAL_MANUFACTURERS = [x.strip() for x in os.getenv("INTERNAL_MANUFACTURERS", "Seoul Semiconductor,Seoul Viosys,SSC,SVC").split(",") if x.strip()]
+SQLITE_PATH = Path(os.getenv("SQLITE_PATH", str(PERSISTENT_ROOT / "chatbot.db")))
 
 COLUMN_ALIASES = {
     "part_number": ["Part_Number", "품번", "PN", "Part No", "PartNo"],
@@ -60,11 +58,7 @@ DISPLAY_NAME = {
 }
 COMPARE_FIELDS = ["manufacturer","brand","series","part_number","status","application","package","cct_k","cri","luminous_flux_lm","efficacy_lm_w","forward_voltage_typ_v","test_current_ma","macadam_step","price_level","lead_time_weeks","replacement_for","competitor_brand","remark"]
 
-DATA_DIR.mkdir(exist_ok=True)
-UPLOAD_DIR.mkdir(exist_ok=True)
-REVIEW_DIR.mkdir(exist_ok=True)
-
-app = FastAPI(title="Final Product Chatbot", version="1.0.0")
+app = FastAPI(title="Persistent Product Chatbot", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS if ALLOWED_ORIGINS != ["*"] else ["*"],
@@ -72,7 +66,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
 _df_cache: Optional[pd.DataFrame] = None
 
 class QueryRequest(BaseModel):
@@ -88,6 +81,26 @@ class ApproveCandidateRequest(BaseModel):
 def check_admin_token(token: Optional[str]):
     if token != ADMIN_TOKEN:
         raise HTTPException(status_code=401, detail="관리자 토큰이 올바르지 않습니다.")
+
+def db_conn():
+    conn = sqlite3.connect(SQLITE_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_sqlite():
+    conn = db_conn()
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS review_candidates (
+        candidate_id TEXT PRIMARY KEY,
+        source_filename TEXT,
+        pdf_type TEXT,
+        candidate_json TEXT,
+        raw_text_excerpt TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+    conn.commit()
+    conn.close()
 
 def to_number(v: Any):
     if v is None or str(v).strip() == "":
@@ -118,8 +131,16 @@ def load_raw_file(path: Path) -> pd.DataFrame:
         return pd.read_csv(path)
     return pd.read_excel(path, sheet_name=SHEET_NAME)
 
+def ensure_default_files():
+    if not DATA_FILE.exists():
+        sample_path = BASE_DIR / "data" / "product_master.xlsx"
+        if sample_path.exists():
+            DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(sample_path, DATA_FILE)
+
 def load_df(force_reload: bool=False) -> pd.DataFrame:
     global _df_cache
+    ensure_default_files()
     if _df_cache is not None and not force_reload:
         return _df_cache
     if not DATA_FILE.exists():
@@ -131,6 +152,7 @@ def save_df(df: pd.DataFrame):
     export = pd.DataFrame()
     for std, aliases in COLUMN_ALIASES.items():
         export[aliases[0]] = df.get(std, "")
+    DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
     with pd.ExcelWriter(DATA_FILE, engine="openpyxl") as writer:
         export.to_excel(writer, index=False, sheet_name=SHEET_NAME)
     load_df(force_reload=True)
@@ -177,22 +199,14 @@ def filter_df(df: pd.DataFrame, query: str) -> pd.DataFrame:
     result = df.copy()
     cct = extract_cct(query)
     cri = extract_cri(query)
-    if cct:
-        result = result[result["cct_k"] == cct]
-    if cri:
-        result = result[result["cri"] >= cri]
-    if "실내용" in q:
-        result = result[result["application"].astype(str).str.contains("실내용", na=False)]
-    if "옥외용" in q:
-        result = result[result["application"].astype(str).str.contains("옥외용", na=False)]
-    if "3030" in q:
-        result = result[result["package"].astype(str).str.contains("3030", na=False)]
-    if "2835" in q:
-        result = result[result["package"].astype(str).str.contains("2835", na=False)]
-    if "양산" in q:
-        result = result[result["status"].astype(str).str.contains("양산", na=False)]
-    if result.empty:
-        result = search_by_keyword(df, query)
+    if cct: result = result[result["cct_k"] == cct]
+    if cri: result = result[result["cri"] >= cri]
+    if "실내용" in q: result = result[result["application"].astype(str).str.contains("실내용", na=False)]
+    if "옥외용" in q: result = result[result["application"].astype(str).str.contains("옥외용", na=False)]
+    if "3030" in q: result = result[result["package"].astype(str).str.contains("3030", na=False)]
+    if "2835" in q: result = result[result["package"].astype(str).str.contains("2835", na=False)]
+    if "양산" in q: result = result[result["status"].astype(str).str.contains("양산", na=False)]
+    if result.empty: result = search_by_keyword(df, query)
     return result.head(20)
 
 def price_score(level: str) -> int:
@@ -319,37 +333,38 @@ def extract_candidate_from_text(text: str, filename: str) -> Dict[str, Any]:
     efficacy = find_pattern(text, [r"(\d+\.?\d*)\s*lm/W", r"Efficacy[:\s]+(\d+\.?\d*)"])
     vf = find_pattern(text, [r"Forward\s*Voltage[:\s]+(\d+\.?\d*)", r"Vf[:\s]+(\d+\.?\d*)"])
     current = find_pattern(text, [r"Test\s*Current[:\s]+(\d+\.?\d*)\s*mA", r"If[:\s]+(\d+\.?\d*)\s*mA"])
-    return {
-        "part_number": part_number, "manufacturer": manufacturer, "brand": manufacturer, "series":"", "status":"검토대기",
-        "application":"", "package": package, "cct_k": to_number(cct), "cri": to_number(cri),
-        "luminous_flux_lm": to_number(flux), "efficacy_lm_w": to_number(efficacy),
-        "forward_voltage_typ_v": to_number(vf), "test_current_ma": to_number(current), "macadam_step": None,
-        "price_level":"", "lead_time_weeks": None, "replacement_for":"", "competitor_brand": manufacturer,
-        "remark": f"PDF 자동추출 후보 / source={filename}"
-    }
+    return {"part_number": part_number, "manufacturer": manufacturer, "brand": manufacturer, "series":"", "status":"검토대기", "application":"", "package": package, "cct_k": to_number(cct), "cri": to_number(cri), "luminous_flux_lm": to_number(flux), "efficacy_lm_w": to_number(efficacy), "forward_voltage_typ_v": to_number(vf), "test_current_ma": to_number(current), "macadam_step": None, "price_level":"", "lead_time_weeks": None, "replacement_for":"", "competitor_brand": manufacturer, "remark": f"PDF 자동추출 후보 / source={filename}"}
 
 def save_candidate(candidate: Dict[str, Any], source_filename: str, pdf_type: str, raw_text: str):
     candidate_id = str(uuid.uuid4())
-    payload = {"candidate_id": candidate_id, "source_filename": source_filename, "pdf_type": pdf_type, "candidate": candidate, "raw_text_excerpt": raw_text[:3000]}
-    (REVIEW_DIR / f"{candidate_id}.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    return payload
+    conn = db_conn()
+    conn.execute("INSERT INTO review_candidates(candidate_id, source_filename, pdf_type, candidate_json, raw_text_excerpt) VALUES(?,?,?,?,?)", (candidate_id, source_filename, pdf_type, json.dumps(candidate, ensure_ascii=False), raw_text[:3000]))
+    conn.commit()
+    conn.close()
+    return {"candidate_id": candidate_id, "source_filename": source_filename, "pdf_type": pdf_type, "candidate": candidate, "raw_text_excerpt": raw_text[:3000]}
 
 def list_candidates():
+    conn = db_conn()
+    rows = conn.execute("SELECT candidate_id, source_filename, pdf_type, candidate_json, raw_text_excerpt, created_at FROM review_candidates ORDER BY created_at DESC").fetchall()
+    conn.close()
     out = []
-    for p in REVIEW_DIR.glob("*.json"):
-        try:
-            out.append(json.loads(p.read_text(encoding="utf-8")))
-        except Exception:
-            pass
-    out.sort(key=lambda x: x.get("candidate_id",""))
+    for r in rows:
+        out.append({"candidate_id": r["candidate_id"], "source_filename": r["source_filename"], "pdf_type": r["pdf_type"], "candidate": json.loads(r["candidate_json"]), "raw_text_excerpt": r["raw_text_excerpt"], "created_at": r["created_at"]})
     return out
 
+def delete_candidate(candidate_id: str):
+    conn = db_conn()
+    conn.execute("DELETE FROM review_candidates WHERE candidate_id = ?", (candidate_id,))
+    conn.commit()
+    conn.close()
+
 def apply_candidate(candidate_id: str, mode: str="upsert"):
-    path = REVIEW_DIR / f"{candidate_id}.json"
-    if not path.exists():
+    conn = db_conn()
+    row = conn.execute("SELECT * FROM review_candidates WHERE candidate_id = ?", (candidate_id,)).fetchone()
+    conn.close()
+    if not row:
         raise HTTPException(status_code=404, detail="검토 후보를 찾지 못했습니다.")
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    candidate = payload["candidate"]
+    candidate = json.loads(row["candidate_json"])
     df = load_df().copy()
     pn = str(candidate.get("part_number","")).strip()
     if not pn:
@@ -371,13 +386,18 @@ def apply_candidate(candidate_id: str, mode: str="upsert"):
         else:
             df = pd.concat([df, pd.DataFrame([candidate])], ignore_index=True)
     save_df(df)
-    path.unlink(missing_ok=True)
+    delete_candidate(candidate_id)
     return {"ok": True, "message": "DB 반영 완료", "part_number": pn, "mode": mode}
+
+@app.on_event("startup")
+def startup():
+    init_sqlite()
+    ensure_default_files()
 
 @app.get("/health")
 def health():
     df = load_df()
-    return {"ok": True, "rows": len(df), "data_file": DATA_FILE.name, "review_queue": len(list_candidates())}
+    return {"ok": True, "rows": len(df), "data_file": str(DATA_FILE), "review_queue": len(list_candidates()), "sqlite_path": str(SQLITE_PATH)}
 
 @app.post("/query")
 def query(req: QueryRequest):
@@ -385,14 +405,6 @@ def query(req: QueryRequest):
         return answer_from_query(load_df(), req.query)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"query 처리 오류: {e}")
-
-@app.post("/search")
-def search(req: QueryRequest):
-    try:
-        result = filter_df(load_df(), req.query)
-        return {"items": rows_to_records(result), "count": len(result)}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"search 처리 오류: {e}")
 
 @app.post("/compare")
 def compare(req: CompareRequest):
@@ -416,9 +428,10 @@ async def upload_db(file: UploadFile = File(...), x_admin_token: Optional[str] =
             raise HTTPException(status_code=400, detail="유효한 DB 데이터를 찾지 못했습니다.")
         if DATA_FILE.exists():
             shutil.copy2(DATA_FILE, DATA_FILE.with_suffix(DATA_FILE.suffix + ".bak"))
+        DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(temp_path, DATA_FILE)
         load_df(force_reload=True)
-        return {"ok": True, "message": "공식 DB 업로드 완료", "rows": len(std), "filename": file.filename}
+        return {"ok": True, "message": "공식 DB 업로드 완료", "rows": len(std), "filename": file.filename, "saved_to": str(DATA_FILE)}
     finally:
         temp_path.unlink(missing_ok=True)
 
@@ -460,7 +473,7 @@ def approve(req: ApproveCandidateRequest, x_admin_token: Optional[str] = Header(
 
 @app.get("/admin/sample")
 def sample():
-    return FileResponse(DATA_DIR / "sample_product_master.csv", filename="sample_product_master.csv")
+    return FileResponse(BASE_DIR / "data" / "sample_product_master.csv", filename="sample_product_master.csv")
 
 FRONTEND_DIR = BASE_DIR / "frontend"
 app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")

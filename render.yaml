@@ -1,9 +1,13 @@
 services:
   - type: web
-    name: final-product-chatbot
+    name: final-product-chatbot-persistent
     env: python
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    disk:
+      name: chatbot-data
+      mountPath: /data
+      sizeGB: 1
     envVars:
       - key: ADMIN_TOKEN
         value: korea_lighting_2026
@@ -13,3 +17,5 @@ services:
         value: "*"
       - key: INTERNAL_MANUFACTURERS
         value: "Seoul Semiconductor,Seoul Viosys,SSC,SVC"
+      - key: PERSISTENT_ROOT
+        value: /data
