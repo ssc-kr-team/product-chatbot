@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: final-product-chatbot
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: ADMIN_TOKEN
+        value: korea_lighting_2026
+      - key: PRODUCT_MASTER_SHEET
+        value: MASTER_DB
+      - key: ALLOWED_ORIGINS
+        value: "*"
+      - key: INTERNAL_MANUFACTURERS
+        value: "Seoul Semiconductor,Seoul Viosys,SSC,SVC"
